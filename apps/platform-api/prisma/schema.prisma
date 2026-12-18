@@ -1,0 +1,589 @@
+// Platform database: what the platform knows ABOUT tenants. No tenant business data.
+// Source: ER Model, Part 1 (19 tables). Columns marked "tenant ref" are plain IDs
+// from a tenant database, never foreign keys.
+//
+// Conventions:
+// - tables and columns are snake_case in the database, camelCase in code
+// - primary keys are UUID v7, made by Postgres itself (uuidv7())
+// - timestamps are timestamptz in UTC
+// - money is numeric(18,6) in EUR
+// - secrets are never stored: only *_secret_ref columns with the secret's name
+//
+// Rules the schema language cannot express (the citext extension, check constraints,
+// the append-only trigger on platform_audit_event and the role seed) are written by
+// hand in the migration SQL.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+  // needed for the partial unique index on tenant_subscription
+  previewFeatures     = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Status and type values (exactly as in the ER model)
+// ---------------------------------------------------------------------------
+
+enum BillingInterval {
+  monthly
+  yearly
+
+  @@map("billing_interval")
+}
+
+enum IsolationTier {
+  dedicated_server
+  dedicated_database
+
+  @@map("isolation_tier")
+}
+
+enum PlanStatus {
+  active
+  retired
+
+  @@map("plan_status")
+}
+
+enum TenantStatus {
+  provisioning
+  trial
+  active
+  suspended
+  cancelled
+  deleted
+
+  @@map("tenant_status")
+}
+
+enum SubscriptionStatus {
+  trial
+  active
+  past_due
+  cancelled
+  ended
+
+  @@map("subscription_status")
+}
+
+enum InvoiceStatus {
+  draft
+  issued
+  paid
+  overdue
+  void
+
+  @@map("invoice_status")
+}
+
+enum DeploymentStatus {
+  provisioning
+  ready
+  failed
+  suspended
+  decommissioned
+
+  @@map("deployment_status")
+}
+
+enum CdrSource {
+  sftp
+
+  @@map("cdr_source")
+}
+
+enum YesimConnectionStatus {
+  active
+  invalid
+  disabled
+
+  @@map("yesim_connection_status")
+}
+
+enum ProvisioningJobType {
+  create
+  migrate_schema
+  change_plan
+  suspend
+  resume
+  backup
+  export
+  delete
+  upgrade
+
+  @@map("provisioning_job_type")
+}
+
+enum ProvisioningJobStatus {
+  queued
+  running
+  waiting_manual
+  succeeded
+  failed
+  cancelled
+
+  @@map("provisioning_job_status")
+}
+
+enum ProvisioningStepStatus {
+  pending
+  running
+  done
+  failed
+  waiting_manual
+  skipped
+
+  @@map("provisioning_step_status")
+}
+
+enum PlatformUserStatus {
+  invited
+  active
+  locked
+  disabled
+
+  @@map("platform_user_status")
+}
+
+// ---------------------------------------------------------------------------
+// A. Plans and tenants
+// ---------------------------------------------------------------------------
+
+/// P1. The plans we sell. The limit columns are the defaults for new tenants (null = unlimited).
+model SubscriptionPlan {
+  id                  String          @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  code                String          @unique
+  name                String
+  description         String?
+  price               Decimal         @db.Decimal(18, 6)
+  currency            String          @default("EUR") @db.Char(3)
+  billingInterval     BillingInterval @map("billing_interval")
+  isolationTier       IsolationTier   @map("isolation_tier")
+  trialDays           Int?            @map("trial_days")
+  maxSubResellers     Int?            @map("max_sub_resellers")
+  maxEsims            Int?            @map("max_esims")
+  maxUsers            Int?            @map("max_users")
+  maxPackageTemplates Int?            @map("max_package_templates")
+  maxStorageGb        Int?            @map("max_storage_gb")
+  customBranding      Boolean         @default(false) @map("custom_branding")
+  customDomain        Boolean         @default(false) @map("custom_domain")
+  apiAccess           Boolean         @default(false) @map("api_access")
+  status              PlanStatus      @default(active)
+  createdAt           DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  subscriptions TenantSubscription[]
+
+  @@map("subscription_plan")
+}
+
+/// P2. A customer of the platform. Soft-deleted only.
+model Tenant {
+  id           String       @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  name         String
+  /// Permanent. Used in the tenant's address and database name.
+  slug         String       @unique
+  status       TenantStatus @default(provisioning)
+  ownerName    String       @map("owner_name")
+  /// First admin to invite.
+  ownerEmail   String       @map("owner_email") @db.Citext
+  billingEmail String?      @map("billing_email") @db.Citext
+  /// ISO 3166-1 alpha-2.
+  country      String?      @db.Char(2)
+  notes        String?
+  createdById  String       @map("created_by") @db.Uuid
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt    DateTime?    @map("deleted_at") @db.Timestamptz(6)
+
+  createdBy          PlatformUser          @relation("TenantCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  limit              TenantLimit?
+  subscriptions      TenantSubscription[]
+  deployment         TenantDeployment?
+  yesimConnection    YesimConnection?
+  provisioningJobs   ProvisioningJob[]
+  usageSnapshots     TenantUsageSnapshot[]
+  breakGlassSessions BreakGlassSession[]
+  auditEvents        PlatformAuditEvent[]
+
+  @@index([createdById])
+  @@map("tenant")
+}
+
+/// P3. One row per tenant, copied from its plan and editable for custom deals.
+model TenantLimit {
+  tenantId            String   @id @map("tenant_id") @db.Uuid
+  maxSubResellers     Int?     @map("max_sub_resellers")
+  maxEsims            Int?     @map("max_esims")
+  maxUsers            Int?     @map("max_users")
+  maxPackageTemplates Int?     @map("max_package_templates")
+  maxStorageGb        Int?     @map("max_storage_gb")
+  customBranding      Boolean  @default(false) @map("custom_branding")
+  customDomain        Boolean  @default(false) @map("custom_domain")
+  apiAccess           Boolean  @default(false) @map("api_access")
+  /// True once edited away from the plan defaults.
+  isCustom            Boolean  @default(false) @map("is_custom")
+  /// Null when the system copied the values from the plan.
+  updatedById         String?  @map("updated_by") @db.Uuid
+  updatedAt           DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant    Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  updatedBy PlatformUser? @relation("TenantLimitUpdatedBy", fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@index([updatedById])
+  @@map("tenant_limit")
+}
+
+/// P4. Which plan a tenant is on, with history. At most one trial, active or
+/// past_due row per tenant. The index condition is written the way Postgres stores
+/// it, so the migration check sees no difference.
+model TenantSubscription {
+  id            String             @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  tenantId      String             @map("tenant_id") @db.Uuid
+  planId        String             @map("plan_id") @db.Uuid
+  status        SubscriptionStatus
+  priceOverride Decimal?           @map("price_override") @db.Decimal(18, 6)
+  startsAt      DateTime           @map("starts_at") @db.Timestamptz(6)
+  endsAt        DateTime?          @map("ends_at") @db.Timestamptz(6)
+  renewsAt      DateTime?          @map("renews_at") @db.Timestamptz(6)
+  cancelledAt   DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  createdById   String             @map("created_by") @db.Uuid
+
+  tenant    Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  plan      SubscriptionPlan      @relation(fields: [planId], references: [id], onDelete: Restrict)
+  createdBy PlatformUser          @relation("TenantSubscriptionCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  invoices  SubscriptionInvoice[]
+
+  @@unique([tenantId], map: "tenant_subscription_one_current_key", where: raw("(status = ANY (ARRAY['trial'::subscription_status, 'active'::subscription_status, 'past_due'::subscription_status]))"))
+  @@index([tenantId])
+  @@index([planId])
+  @@index([createdById])
+  @@map("tenant_subscription")
+}
+
+/// P5.
+model SubscriptionInvoice {
+  id                   String        @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  invoiceNumber        String        @unique @map("invoice_number")
+  tenantSubscriptionId String        @map("tenant_subscription_id") @db.Uuid
+  periodStart          DateTime      @map("period_start") @db.Timestamptz(6)
+  periodEnd            DateTime      @map("period_end") @db.Timestamptz(6)
+  amount               Decimal       @db.Decimal(18, 6)
+  currency             String        @default("EUR") @db.Char(3)
+  status               InvoiceStatus @default(draft)
+  issuedAt             DateTime?     @map("issued_at") @db.Timestamptz(6)
+  dueAt                DateTime?     @map("due_at") @db.Timestamptz(6)
+  paidAt               DateTime?     @map("paid_at") @db.Timestamptz(6)
+  paymentReference     String?       @map("payment_reference")
+
+  tenantSubscription TenantSubscription @relation(fields: [tenantSubscriptionId], references: [id], onDelete: Restrict)
+
+  @@index([tenantSubscriptionId])
+  @@map("subscription_invoice")
+}
+
+// ---------------------------------------------------------------------------
+// B. Server space, Yesim and provisioning
+// ---------------------------------------------------------------------------
+
+/// P6. Where the tenant's app and database run.
+model TenantDeployment {
+  tenantId            String           @id @map("tenant_id") @db.Uuid
+  serverHost          String?          @map("server_host")
+  region              String?
+  dbHost              String?          @map("db_host")
+  dbName              String?          @unique @map("db_name")
+  /// Name of the secret holding the DB credentials.
+  dbSecretRef         String?          @map("db_secret_ref")
+  appDomain           String?          @unique @map("app_domain")
+  /// Version of the esim-tenant container image deployed.
+  tenantImageVersion  String?          @map("tenant_image_version")
+  /// Name of the secret holding this tenant's /internal service key.
+  serviceKeySecretRef String?          @map("service_key_secret_ref")
+  /// The tenant database's migration version.
+  schemaVersion       String?          @map("schema_version")
+  lastMigratedAt      DateTime?        @map("last_migrated_at") @db.Timestamptz(6)
+  status              DeploymentStatus @default(provisioning)
+  provisionedAt       DateTime?        @map("provisioned_at") @db.Timestamptz(6)
+  decommissionedAt    DateTime?        @map("decommissioned_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("tenant_deployment")
+}
+
+/// P7. The tenant's own Yesim account. The token itself is never stored.
+model YesimConnection {
+  tenantId             String                @id @map("tenant_id") @db.Uuid
+  /// e.g. https://ocs-api.yesim.app:7443
+  apiBaseUrl           String                @map("api_base_url")
+  /// Name of the secret holding the Yesim token.
+  tokenSecretRef       String                @map("token_secret_ref")
+  /// The tenant's ID in Yesim (getResellerInfo), set by the first successful check.
+  yesimResellerId      String?               @unique @map("yesim_reseller_id")
+  networkProfileId     String?               @map("network_profile_id")
+  defaultPoolAccountId String?               @map("default_pool_account_id")
+  cdrSource            CdrSource             @default(sftp) @map("cdr_source")
+  cdrHost              String?               @map("cdr_host")
+  /// getResellerInfo.cdrFolder; files are in realtime_cdr/incoming.
+  cdrFolder            String?               @map("cdr_folder")
+  cdrIntervalMinutes   Int                   @default(15) @map("cdr_interval_minutes")
+  /// Public IP given to Yesim for SFTP access.
+  allowlistedIp        String?               @map("allowlisted_ip") @db.Inet
+  /// Name of the secret holding the SFTP key or password.
+  cdrSecretRef         String?               @map("cdr_secret_ref")
+  sftpUsername         String?               @map("sftp_username")
+  lastCdrFileAt        DateTime?             @map("last_cdr_file_at") @db.Timestamptz(6)
+  status               YesimConnectionStatus @default(active)
+  lastVerifiedAt       DateTime?             @map("last_verified_at") @db.Timestamptz(6)
+  webhooksVerifiedAt   DateTime?             @map("webhooks_verified_at") @db.Timestamptz(6)
+  firstCdrAt           DateTime?             @map("first_cdr_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("yesim_connection")
+}
+
+/// P8. A provisioning workflow, run as ordered steps (P13).
+model ProvisioningJob {
+  id            String                @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  tenantId      String                @map("tenant_id") @db.Uuid
+  type          ProvisioningJobType
+  status        ProvisioningJobStatus @default(queued)
+  /// step_key of the step running or stopped.
+  currentStep   String?               @map("current_step")
+  requestedById String                @map("requested_by") @db.Uuid
+  startedAt     DateTime?             @map("started_at") @db.Timestamptz(6)
+  finishedAt    DateTime?             @map("finished_at") @db.Timestamptz(6)
+  log           String?
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant      Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  requestedBy PlatformUser          @relation("ProvisioningJobRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  steps       ProvisioningJobStep[]
+
+  @@index([tenantId, status])
+  @@index([requestedById])
+  @@map("provisioning_job")
+}
+
+/// P13. One step of a provisioning workflow. Every step is safe to repeat.
+model ProvisioningJobStep {
+  id                String                 @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  provisioningJobId String                 @map("provisioning_job_id") @db.Uuid
+  /// e.g. verify_yesim_api, verify_sftp, create_database, run_migrations
+  stepKey           String                 @map("step_key")
+  position          Int
+  status            ProvisioningStepStatus @default(pending)
+  attempts          Int                    @default(0)
+  startedAt         DateTime?              @map("started_at") @db.Timestamptz(6)
+  finishedAt        DateTime?              @map("finished_at") @db.Timestamptz(6)
+  error             String?
+  output            Json?
+
+  provisioningJob ProvisioningJob @relation(fields: [provisioningJobId], references: [id], onDelete: Restrict)
+
+  @@unique([provisioningJobId, position])
+  @@unique([provisioningJobId, stepKey])
+  @@map("provisioning_job_step")
+}
+
+/// P9.
+model TenantUsageSnapshot {
+  id               String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  takenAt          DateTime @default(now()) @map("taken_at") @db.Timestamptz(6)
+  subResellerCount Int      @map("sub_reseller_count")
+  agentCount       Int      @map("agent_count")
+  esimCount        Int      @map("esim_count")
+  userCount        Int      @map("user_count")
+  storageGb        Decimal  @map("storage_gb") @db.Decimal(12, 3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, takenAt])
+  @@map("tenant_usage_snapshot")
+}
+
+// ---------------------------------------------------------------------------
+// C. Platform staff and audit
+// ---------------------------------------------------------------------------
+
+/// P10. Our own staff. Never deleted, only disabled.
+model PlatformUser {
+  id               String             @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  username         String             @unique @db.Citext
+  email            String             @unique @db.Citext
+  /// Null while the user is only invited.
+  passwordHash     String?            @map("password_hash")
+  name             String
+  /// Encrypted, never plain.
+  totpSecretEnc    String?            @map("totp_secret_enc")
+  roleId           String             @map("role_id") @db.Uuid
+  status           PlatformUserStatus @default(invited)
+  failedLoginCount Int                @default(0) @map("failed_login_count")
+  lockedUntil      DateTime?          @map("locked_until") @db.Timestamptz(6)
+  lastLoginAt      DateTime?          @map("last_login_at") @db.Timestamptz(6)
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  role                       PlatformRole         @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  passkeys                   PlatformPasskey[]
+  sessions                   PlatformSession[]
+  invitesSent                PlatformInvite[]
+  breakGlassSessions         BreakGlassSession[]
+  auditEvents                PlatformAuditEvent[]
+  tenantsCreated             Tenant[]             @relation("TenantCreatedBy")
+  tenantLimitsUpdated        TenantLimit[]        @relation("TenantLimitUpdatedBy")
+  tenantSubscriptionsCreated TenantSubscription[] @relation("TenantSubscriptionCreatedBy")
+  provisioningJobsRequested  ProvisioningJob[]    @relation("ProvisioningJobRequestedBy")
+
+  @@index([roleId])
+  @@map("platform_user")
+}
+
+/// P14. Fixed roles for now (owner, operator, support, billing), stored as rows.
+model PlatformRole {
+  id   String @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  code String @unique
+  name String
+
+  users       PlatformUser[]
+  permissions PlatformRolePermission[]
+  invites     PlatformInvite[]
+
+  @@map("platform_role")
+}
+
+/// P15. One row per platform permission code (Permissions, Part B).
+model PlatformPermission {
+  id          String  @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  code        String  @unique
+  description String
+  requiresMfa Boolean @default(false) @map("requires_mfa")
+
+  roles PlatformRolePermission[]
+
+  @@map("platform_permission")
+}
+
+/// P16.
+model PlatformRolePermission {
+  roleId       String @map("role_id") @db.Uuid
+  permissionId String @map("permission_id") @db.Uuid
+
+  role       PlatformRole       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission PlatformPermission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+  @@map("platform_role_permission")
+}
+
+/// P17. WebAuthn passkeys of platform users.
+model PlatformPasskey {
+  id             String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  platformUserId String    @map("platform_user_id") @db.Uuid
+  /// base64url, as returned by WebAuthn libraries.
+  credentialId   String    @unique @map("credential_id")
+  publicKey      Bytes     @map("public_key")
+  signCount      BigInt    @default(0) @map("sign_count")
+  /// e.g. "MacBook Touch ID"
+  name           String
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastUsedAt     DateTime? @map("last_used_at") @db.Timestamptz(6)
+
+  platformUser PlatformUser @relation(fields: [platformUserId], references: [id], onDelete: Restrict)
+
+  @@index([platformUserId])
+  @@map("platform_passkey")
+}
+
+/// P18. Sign-in sessions. Only a hash of the refresh token is stored.
+model PlatformSession {
+  id               String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  platformUserId   String    @map("platform_user_id") @db.Uuid
+  refreshTokenHash String    @unique @map("refresh_token_hash")
+  ip               String?   @db.Inet
+  userAgent        String?   @map("user_agent")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastUsedAt       DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(6)
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  platformUser PlatformUser @relation(fields: [platformUserId], references: [id], onDelete: Restrict)
+
+  @@index([platformUserId])
+  @@map("platform_session")
+}
+
+/// P19. Staff invites. Only a hash of the invite token is stored.
+model PlatformInvite {
+  id          String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  email       String    @db.Citext
+  roleId      String    @map("role_id") @db.Uuid
+  tokenHash   String    @unique @map("token_hash")
+  invitedById String    @map("invited_by") @db.Uuid
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  acceptedAt  DateTime? @map("accepted_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  role      PlatformRole @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  invitedBy PlatformUser @relation(fields: [invitedById], references: [id], onDelete: Restrict)
+
+  @@index([roleId])
+  @@index([invitedById])
+  @@index([email])
+  @@map("platform_invite")
+}
+
+/// P11. Time-limited, view-only access to one tenant (or one org in it).
+model BreakGlassSession {
+  id             String    @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  tenantId       String    @map("tenant_id") @db.Uuid
+  /// tenant ref: the org being accessed (null = whole tenant). Not a foreign key.
+  orgId          String?   @map("org_id") @db.Uuid
+  platformUserId String    @map("platform_user_id") @db.Uuid
+  ticketRef      String    @map("ticket_ref")
+  reason         String
+  startsAt       DateTime  @default(now()) @map("starts_at") @db.Timestamptz(6)
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz(6)
+  endedAt        DateTime? @map("ended_at") @db.Timestamptz(6)
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  platformUser PlatformUser @relation(fields: [platformUserId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@index([platformUserId])
+  @@map("break_glass_session")
+}
+
+/// P12. Append-only and hash-chained. A trigger rejects UPDATE, DELETE and TRUNCATE.
+model PlatformAuditEvent {
+  id             String   @id @default(dbgenerated("uuidv7()")) @db.Uuid
+  /// Null for actions by the system (background jobs).
+  platformUserId String?  @map("platform_user_id") @db.Uuid
+  tenantId       String?  @map("tenant_id") @db.Uuid
+  /// e.g. tenant.create, limit.update, break_glass.start
+  action         String
+  /// Before and after values.
+  details        Json?
+  requestId      String?  @map("request_id")
+  prevHash       String?  @map("prev_hash")
+  hash           String
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  platformUser PlatformUser? @relation(fields: [platformUserId], references: [id], onDelete: Restrict)
+  tenant       Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([platformUserId])
+  @@index([tenantId, createdAt])
+  @@index([createdAt])
+  @@map("platform_audit_event")
+}

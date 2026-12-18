@@ -83,6 +83,32 @@ podman compose --env-file .env -f infra/compose.yaml down
 
 The database is kept between runs. To delete it as well, add `-v` to the `down` command.
 
+## Database
+
+The platform database schema lives in `apps/platform-api/prisma/`:
+
+- `schema.prisma`: the 19 platform tables
+- `migrations/`: the SQL that builds the database, applied in order
+
+Prisma reads `DATABASE_URL` from the root `.env` (see `.env.example`; port 5433 is the Postgres from compose). Start Postgres first:
+
+```bash
+podman compose --env-file .env -f infra/compose.yaml up -d postgres
+```
+
+Then, from `apps/platform-api`:
+
+```bash
+pnpm db:migrate         # apply all migrations to the local database
+pnpm db:reset           # wipe the local database and rebuild it from all migrations
+pnpm test:integration   # build a throwaway database from all migrations and test it
+pnpm migrate:check      # fail if the migrations and schema.prisma differ
+```
+
+`db:reset` only runs against `127.0.0.1` or `localhost` on port 5433, so it can never wipe a database on a server. The integration tests create and drop their own database and never touch the local data.
+
+To change the schema: edit `schema.prisma`, then run `pnpm exec prisma migrate dev --name <short-name>` to create a new migration. Never edit a migration that has already been merged.
+
 ## Checks
 
 ```bash
@@ -92,7 +118,7 @@ pnpm test
 pnpm format        # fixes the formatting
 ```
 
-Lint, typecheck and test also run on every push.
+Every pull request into `dev` or `main` also runs integration tests, the migration check, a secret scan, a dependency audit and a forbidden-terms check (see `BRANCHING.md`).
 
 ## Rules
 

@@ -1,1 +1,3 @@
-export { default } from "@esim-platform/config/eslint";
+import base from "@esim-platform/config/eslint";
+
+export default [{ ignores: ["src/generated/**"] }, ...base];
