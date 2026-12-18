@@ -6,3 +6,7 @@ packages:
 allowBuilds:
   # only sends install statistics to a third party
   "@scarf/scarf": false
+  # checks the Node version before install
+  prisma: true
+  # downloads the schema engine used by prisma migrate
+  "@prisma/engines": true

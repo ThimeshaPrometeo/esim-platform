@@ -5,3 +5,4 @@ dist/
 coverage/
 docs/
 *.md
+apps/platform-api/src/generated/

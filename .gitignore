@@ -10,6 +10,9 @@ coverage/
 *.tsbuildinfo
 next-env.d.ts
 
+# generated database client (made by prisma generate)
+apps/platform-api/src/generated/
+
 # local settings and secrets: only the examples are committed
 .env*
 !.env.example
