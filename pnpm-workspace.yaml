@@ -10,3 +10,9 @@ allowBuilds:
   prisma: true
   # downloads the schema engine used by prisma migrate
   "@prisma/engines": true
+
+# Version fixes for packages pulled in by other packages.
+overrides:
+  # @prisma/config pins effect 3.20.0, which has a high-severity advisory
+  # (GHSA-7589-6fvf-x4pw). 3.22.1 and later fix it; same major version.
+  "@prisma/config>effect": 3.22.6
