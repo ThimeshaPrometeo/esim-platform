@@ -1,0 +1,44 @@
+# Local development only. Run from the repo root:
+#   podman compose --env-file .env -f infra/compose.yaml up --build -d
+# The ports are open on this machine only.
+name: esim-platform
+
+services:
+  postgres:
+    image: docker.io/library/postgres:18.7
+    environment:
+      POSTGRES_DB: ${PLATFORM_DB_NAME:?set it in .env}
+      POSTGRES_USER: ${PLATFORM_DB_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${PLATFORM_DB_PASSWORD:?set it in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - platform-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  platform-api:
+    build:
+      context: ..
+      dockerfile: infra/platform-api.Containerfile
+    environment:
+      SWAGGER_ENABLED: "true"
+    ports:
+      - "127.0.0.1:5000:5000"
+
+  platform-admin:
+    build:
+      context: ..
+      dockerfile: infra/platform-admin.Containerfile
+    environment:
+      PLATFORM_API_URL: http://platform-api:5000
+    ports:
+      - "127.0.0.1:3100:3100"
+    depends_on:
+      - platform-api
+
+volumes:
+  platform-db:

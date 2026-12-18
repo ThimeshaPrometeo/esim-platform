@@ -1,0 +1,25 @@
+{
+  "name": "@esim-platform/config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./typescript/*": "./typescript/*",
+    "./eslint": "./eslint/base.mjs",
+    "./prettier": "./prettier/index.mjs"
+  },
+  "dependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint-config-prettier": "10.2.0",
+    "globals": "17.15.0",
+    "typescript-eslint": "8.76.0"
+  },
+  "peerDependencies": {
+    "eslint": "^10.0.0",
+    "typescript": "^5.9.0"
+  },
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "typescript": "5.9.3"
+  }
+}
