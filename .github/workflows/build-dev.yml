@@ -1,0 +1,62 @@
+name: Build dev images
+
+# Runs on every push to dev, which happens when a pull request is merged into it.
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-dev
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - image: esim-platform-api
+            containerfile: infra/platform-api.Containerfile
+          - image: esim-platform-admin
+            containerfile: infra/platform-admin.Containerfile
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Work out the image name and tag
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}" >> "$GITHUB_ENV"
+          echo "TAG=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+      - name: Build (Podman)
+        run: |
+          podman build \
+            -f "${{ matrix.containerfile }}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$IMAGE:$TAG" .
+      - name: Push to ghcr.io
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$REGISTRY_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push "$IMAGE:$TAG"
+          echo "Pushed $IMAGE:$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # ---------------------------------------------------------------------------
+      # PLACEHOLDER: deploy to staging.
+      # We have no staging server yet. Replace this step when one exists.
+      # ---------------------------------------------------------------------------
+      - name: "PLACEHOLDER: deploy to staging"
+        run: echo "No staging server yet. Nothing was deployed."
