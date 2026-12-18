@@ -1,0 +1,8 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Install scripts are blocked unless allowed here.
+allowBuilds:
+  # only sends install statistics to a third party
+  "@scarf/scarf": false
